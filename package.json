@@ -1,26 +1,28 @@
 {
   "name": "@briananders/two-way-merge",
-  "version": "1.0.5",
+  "version": "2.0.1",
+  "type": "module",
   "description": "Merges two directories into each other",
   "main": "index.js",
   "author": "Brian Anders",
   "license": "ISC",
   "dependencies": {
-    "chalk": "^5.0.1",
-    "commander": "^9.1.0",
-    "crypto": "^1.0.1",
-    "fs-extra": "^10.0.1",
-    "glob": "^7.2.0",
-    "utimes": "^5.1.1"
+    "commander": "^12.0.0",
+    "fs-extra": "^11.0.0",
+    "glob": "^13.0.0"
+  },
+  "devDependencies": {
+    "vitest": "^4.0.0"
   },
   "bin": {
     "twowaymerge": "index.js"
   },
   "engines": {
-    "node": "^17.5.0"
+    "node": ">=18.0.0"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "repository": {
     "type": "git",
