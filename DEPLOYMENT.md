@@ -23,3 +23,5 @@ A publishing worktree sets QUALITY_BASE to its source commit parent and runs the
 The Node quality gate runs `npm audit --audit-level=moderate` before product checks. Dependency updates must retain the behavioral and coverage gates; an audit outage or moderate-or-higher finding blocks publication.
 
 Version automation creates an immutable v<version> tag on the tested main push tip. Each destination creates its own checkpoint tag after it accepts the release.
+
+Keep tokens outside repository contents and history. Workflows may reference secret names such as `secrets.VSCE_TOKEN`. Enter values directly in the authorized secret store. For npm, use trusted publishing where configured. If a value enters public history, notify the owner with its location and provider so they can revoke and replace it.
