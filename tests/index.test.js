@@ -22,6 +22,7 @@ import {
 
 let testDir, dirA, dirB;
 
+/** Build a nested file fixture whose contents and timestamps remain under test ownership. */
 function writeFile(dir, relPath, content = 'test content') {
   const fullPath = path.join(dir, relPath);
   fs.mkdirpSync(path.dirname(fullPath));
@@ -29,6 +30,7 @@ function writeFile(dir, relPath, content = 'test content') {
   return fullPath;
 }
 
+/** Set deterministic modification times so conflict tests never depend on execution speed. */
 function setMtime(filePath, date) {
   fs.utimesSync(filePath, date, date);
 }
@@ -91,14 +93,14 @@ describe('loadDeletions / saveDeletions', () => {
     expect(loaded.size).toBe(2);
   });
 
-  it('returns empty set when manifest is malformed JSON', () => {
+  it('rejects malformed deletion JSON rather than forgetting tombstones', () => {
     fs.writeFileSync(path.join(dirA, DELETIONS_FILE), 'not json');
-    expect(loadDeletions(dirA).size).toBe(0);
+    expect(() => loadDeletions(dirA)).toThrow(/state JSON/);
   });
 
-  it('returns empty set when deletions key is missing', () => {
+  it('rejects deletion state with a missing schema field', () => {
     fs.writeJsonSync(path.join(dirA, DELETIONS_FILE), { version: 1 });
-    expect(loadDeletions(dirA).size).toBe(0);
+    expect(() => loadDeletions(dirA)).toThrow(/state/);
   });
 });
 
@@ -118,14 +120,14 @@ describe('loadCatalog / saveCatalog', () => {
     expect(loaded.size).toBe(2);
   });
 
-  it('returns empty set when catalog is malformed JSON', () => {
+  it('rejects malformed catalog JSON rather than losing deletion evidence', () => {
     fs.writeFileSync(path.join(dirA, SYNC_CATALOG_FILE), 'not json');
-    expect(loadCatalog(dirA).size).toBe(0);
+    expect(() => loadCatalog(dirA)).toThrow(/state JSON/);
   });
 
-  it('returns empty set when synced key is missing', () => {
+  it('rejects catalog state with a missing schema field', () => {
     fs.writeJsonSync(path.join(dirA, SYNC_CATALOG_FILE), { version: 1 });
-    expect(loadCatalog(dirA).size).toBe(0);
+    expect(() => loadCatalog(dirA)).toThrow(/state/);
   });
 });
 

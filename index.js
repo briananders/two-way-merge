@@ -4,268 +4,253 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import fs from 'fs-extra';
-import { globSync } from 'glob';
 import { program } from 'commander';
-
-const { error, log } = console;
+import { assertNoSymlinks, atomicWrite, listEntries, relativeKey, resolveKey, validateDirectories, validateDirectory, validateRelativeKey } from './src/filesystem.js';
 
 export const DELETIONS_FILE = '.two-way-merge-deletions.json';
 export const SYNC_CATALOG_FILE = '.two-way-merge-catalog.json';
+const STATE_FILES = new Set([DELETIONS_FILE, SYNC_CATALOG_FILE]);
 
-export function loadDeletions(dir) {
-  const deletionsPath = path.join(dir, DELETIONS_FILE);
-  if (!fs.existsSync(deletionsPath)) return new Set();
+/** Load versioned state, treating only a missing file as empty rather than hiding corruption. */
+function loadState(directory, filename, property) {
+  const root = validateDirectory(directory);
+  const statePath = resolveKey(root, '/' + filename);
+  if (!fs.existsSync(statePath)) return new Set();
+  let state;
   try {
-    const data = fs.readJsonSync(deletionsPath);
-    return new Set(Array.isArray(data.deletions) ? data.deletions : []);
-  } catch {
-    return new Set();
+    state = fs.readJsonSync(statePath);
+  } catch (error) {
+    throw new Error(`Invalid sync state JSON in ${statePath}: ${error.message}`);
   }
-}
-
-export function saveDeletions(dir, deletions) {
-  const deletionsPath = path.join(dir, DELETIONS_FILE);
-  fs.writeJsonSync(deletionsPath, {
-    version: 1,
-    deletions: [...deletions].sort(),
-  }, { spaces: 2 });
-}
-
-export function loadCatalog(dir) {
-  const catalogPath = path.join(dir, SYNC_CATALOG_FILE);
-  if (!fs.existsSync(catalogPath)) return new Set();
-  try {
-    const data = fs.readJsonSync(catalogPath);
-    return new Set(Array.isArray(data.synced) ? data.synced : []);
-  } catch {
-    return new Set();
+  if (!state || state.version !== 1 || !Array.isArray(state[property])) {
+    throw new Error(`Invalid versioned sync state in ${statePath}`);
   }
+  const values = new Set();
+  for (const entry of state[property]) {
+    validateRelativeKey(entry);
+    if (STATE_FILES.has(entry.slice(1))) throw new Error('Sync state cannot refer to its own metadata.');
+    resolveKey(root, entry);
+    values.add(entry);
+  }
+  return values;
 }
 
-export function saveCatalog(dir, catalog) {
-  const catalogPath = path.join(dir, SYNC_CATALOG_FILE);
-  fs.writeJsonSync(catalogPath, {
-    version: 1,
-    synced: [...catalog].sort(),
-  }, { spaces: 2 });
+/** Validate the complete state before atomically replacing the prior metadata file. */
+function saveState(directory, filename, property, entries) {
+  const root = validateDirectory(directory);
+  if (!(entries instanceof Set)) throw new TypeError('Sync state must be a Set of paths.');
+  const values = [...entries];
+  for (const entry of values) {
+    validateRelativeKey(entry);
+    if (STATE_FILES.has(entry.slice(1))) throw new Error('Sync state cannot refer to its own metadata.');
+    resolveKey(root, entry);
+  }
+  atomicWrite(resolveKey(root, '/' + filename), temporary => {
+    fs.writeJsonSync(temporary, { version: 1, [property]: values.sort() }, { spaces: 2, flag: 'wx' });
+  });
 }
 
+/** Read deletion tombstones without treating malformed metadata as an empty history. */
+export function loadDeletions(directory) {
+  return loadState(directory, DELETIONS_FILE, 'deletions');
+}
+
+/** Persist a validated, sorted deletion history without partially replacing existing state. */
+export function saveDeletions(directory, deletions) {
+  saveState(directory, DELETIONS_FILE, 'deletions', deletions);
+}
+
+/** Read the last successful shared-file catalog used to identify intentional deletions. */
+export function loadCatalog(directory) {
+  return loadState(directory, SYNC_CATALOG_FILE, 'synced');
+}
+
+/** Persist only validated shared paths after a successful synchronization. */
+export function saveCatalog(directory, catalog) {
+  saveState(directory, SYNC_CATALOG_FILE, 'synced', catalog);
+}
+
+/** Combine tombstones without mutating any input collection. */
 export function mergeDeletionSets(...sets) {
   const merged = new Set();
-  for (const set of sets) {
-    for (const item of set) {
-      merged.add(item);
-    }
+  for (const entries of sets) {
+    if (!(entries instanceof Set)) throw new TypeError('Deletion collections must be Sets.');
+    for (const entry of entries) merged.add(validateRelativeKey(entry));
   }
   return merged;
 }
 
-export function findConflicts(dirs, dirFiles) {
-  const shortFilesA = dirFiles.a.map(f => f.substring(dirs.a.length));
-  const shortFilesBSet = new Set(dirFiles.b.map(f => f.substring(dirs.b.length)));
-  return shortFilesA.filter(f => shortFilesBSet.has(f));
+/** Identify shared relative paths using root-aware containment rather than string slicing. */
+export function findConflicts(directories, files) {
+  const destinationKeys = new Set(files.b.map(filename => relativeKey(directories.b, filename)));
+  return files.a.map(filename => relativeKey(directories.a, filename)).filter(key => destinationKeys.has(key));
 }
 
-export function findNonConflicts(dirFiles, prefix, conflicts) {
-  const conflictSet = new Set(conflicts);
-  return dirFiles.filter(fileName => !conflictSet.has(fileName.substring(prefix.length)));
+/** Select files absent from the conflict set without changing caller-owned arrays. */
+export function findNonConflicts(files, root, conflicts) {
+  const conflictKeys = new Set(conflicts);
+  return files.filter(filename => !conflictKeys.has(relativeKey(root, filename)));
 }
 
-export function getFileHash(fileName) {
-  const fileBuffer = fs.readFileSync(fileName);
-  return createHash('sha256').update(fileBuffer).digest('hex');
+/** Hash a regular file without silently dereferencing a symlink. */
+export function getFileHash(filename) {
+  assertNoSymlinks(filename);
+  if (!fs.statSync(filename).isFile()) throw new Error(`Expected a regular file: ${filename}`);
+  const hash = createHash('sha256');
+  const descriptor = fs.openSync(filename, 'r');
+  const buffer = Buffer.alloc(1024 * 1024);
+  try {
+    let bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
+    while (bytesRead > 0) {
+      hash.update(buffer.subarray(0, bytesRead));
+      bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
+    }
+  } finally {
+    fs.closeSync(descriptor);
+  }
+  return hash.digest('hex');
 }
 
-export function copyTo(filesList, source, destination, deletions = new Set()) {
-  for (const fileName of filesList) {
-    if (fs.lstatSync(fileName).isDirectory()) continue;
-
-    const shortPath = fileName.substring(source.length);
-
-    // If the file is in the deletions manifest, remove it from source and skip
-    if (deletions.has(shortPath)) {
-      fs.removeSync(fileName);
+/** Copy validated regular files atomically and preserve timestamps before exposing each result. */
+export function copyTo(files, source, destination, deletions = new Set()) {
+  const directories = validateDirectories(source, destination);
+  const validatedFiles = files.map(filename => {
+    const key = relativeKey(directories.a, filename);
+    return { key, input: resolveKey(directories.a, key), output: resolveKey(directories.b, key) };
+  });
+  for (const { key, input, output } of validatedFiles) {
+    const statistics = fs.lstatSync(input);
+    if (statistics.isDirectory()) continue;
+    if (!statistics.isFile()) throw new Error(`Expected a regular file: ${input}`);
+    if (deletions.has(key)) {
+      fs.removeSync(input);
       continue;
     }
+    atomicWrite(output, temporary => {
+      fs.copyFileSync(input, temporary, fs.constants.COPYFILE_EXCL);
+      fs.utimesSync(temporary, statistics.atime, statistics.mtime);
+    });
+  }
+}
 
-    const destinationPath = path.normalize(destination + shortPath);
-    const sourceStats = fs.statSync(fileName);
-    fs.mkdirpSync(path.normalize(destination + path.dirname(shortPath)));
-    fs.copyFileSync(fileName, destinationPath);
-    try {
-      // Preserve atime and mtime (btime cannot be set cross-platform)
-      fs.utimesSync(destinationPath, sourceStats.atimeMs / 1000, sourceStats.mtimeMs / 1000);
-    } catch (e) {
-      error('Failed to set file times:', e.message);
+/** Plan one conflict without changing either input, rejecting ambiguous timestamp or type choices. */
+function planConflict(key, directories, deletions) {
+  const sourceFile = resolveKey(directories.a, key);
+  const destinationFile = resolveKey(directories.b, key);
+  if (deletions.has(key)) return { remove: [sourceFile, destinationFile] };
+  const sourceStats = fs.statSync(sourceFile);
+  const destinationStats = fs.statSync(destinationFile);
+  if (sourceStats.isDirectory() && destinationStats.isDirectory()) return null;
+  if (sourceStats.isDirectory() !== destinationStats.isDirectory()) throw new Error(`File/directory conflict: ${key}`);
+  if (getFileHash(sourceFile) === getFileHash(destinationFile)) return null;
+  if (sourceStats.mtimeMs === destinationStats.mtimeMs) throw new Error(`Unresolved equal-timestamp conflict: ${key}`);
+  if (sourceStats.mtimeMs > destinationStats.mtimeMs) return { input: sourceFile, source: directories.a, destination: directories.b };
+  return { input: destinationFile, source: directories.b, destination: directories.a };
+}
+
+/** Validate the entire conflict set before atomically copying any newer file. */
+export function copyConflicts(conflicts, roots, deletions = new Set()) {
+  const directories = validateDirectories(roots.a, roots.b);
+  const plans = conflicts.map(key => planConflict(key, directories, deletions));
+  for (const plan of plans) {
+    if (!plan) continue;
+    if (plan.remove) {
+      for (const filename of plan.remove) fs.removeSync(filename);
+    } else {
+      copyTo([plan.input], plan.source, plan.destination);
     }
   }
 }
 
-export function copyConflicts(conflictList, dirs, deletions = new Set()) {
-  for (const shortName of conflictList) {
-    const fileA = path.normalize(dirs.a + shortName);
-    const fileB = path.normalize(dirs.b + shortName);
+/** Delete only a valid marker's contained target and marker, returning its canonical tombstone. */
+export function attemptDelete(roots, markerKey) {
+  const directories = validateDirectories(roots.a, roots.b);
+  if (typeof markerKey !== 'string' || !markerKey.endsWith('.delete')) throw new Error('Expected a .delete marker path.');
+  const targetKey = validateRelativeKey(markerKey.slice(0, -'.delete'.length));
+  const paths = [resolveKey(directories.a, targetKey), resolveKey(directories.b, targetKey), resolveKey(directories.a, markerKey), resolveKey(directories.b, markerKey)];
+  for (const filename of paths) fs.removeSync(filename);
+  return targetKey;
+}
 
-    // If both copies exist but are marked deleted, remove from both dirs
-    if (deletions.has(shortName)) {
-      for (const f of [fileA, fileB]) {
-        if (fs.existsSync(f)) fs.removeSync(f);
-      }
-      continue;
+/** Validate both trees and metadata before any deletion marker can modify user files. */
+function prepareSync(source, destination) {
+  const directories = validateDirectories(source, destination);
+  for (const root of Object.values(directories)) {
+    listEntries(root);
+    loadDeletions(root);
+    loadCatalog(root);
+  }
+  return directories;
+}
+
+/** Enumerate ordinary sync entries while keeping implementation metadata out of user data. */
+function syncEntries(root) {
+  return listEntries(root).filter(filename => !STATE_FILES.has(path.relative(root, filename)));
+}
+
+/** Apply deletion markers from either root after validating every marker target. */
+function cleanMarkers(directories) {
+  const markers = new Set();
+  for (const root of Object.values(directories)) {
+    for (const filename of syncEntries(root)) {
+      if (filename.endsWith('.delete')) markers.add(relativeKey(root, filename));
     }
+  }
+  if (markers.size === 0) return;
+  for (const key of markers) {
+    validateRelativeKey(key.slice(0, -'.delete'.length));
+    for (const root of Object.values(directories)) resolveKey(root, key.slice(0, -'.delete'.length));
+  }
+  const deletions = mergeDeletionSets(loadDeletions(directories.a), loadDeletions(directories.b));
+  for (const marker of markers) deletions.add(attemptDelete(directories, marker));
+  for (const root of Object.values(directories)) saveDeletions(root, deletions);
+}
 
-    if (!fs.lstatSync(fileA).isDirectory() && getFileHash(fileA) === getFileHash(fileB)) {
-      continue;
-    }
+/** Process explicit .delete markers without allowing invalid roots or state to mutate files. */
+export function clean(source, destination) {
+  cleanMarkers(prepareSync(source, destination));
+}
 
-    const aDate = new Date(fs.statSync(fileA).mtime);
-    const bDate = new Date(fs.statSync(fileB).mtime);
-
-    if (aDate > bDate) {
-      copyTo([fileA], dirs.a, dirs.b);
-    } else if (aDate < bDate) {
-      copyTo([fileB], dirs.b, dirs.a);
-    }
+/** Propagate only deletions proven by both prior successful catalogs. */
+function propagateMissingFiles(directories) {
+  const sourceCatalog = loadCatalog(directories.a);
+  const destinationCatalog = loadCatalog(directories.b);
+  for (const key of sourceCatalog) {
+    if (!destinationCatalog.has(key)) continue;
+    const sourceFile = resolveKey(directories.a, key);
+    const destinationFile = resolveKey(directories.b, key);
+    if (fs.existsSync(sourceFile) && fs.existsSync(destinationFile)) continue;
+    fs.removeSync(sourceFile);
+    fs.removeSync(destinationFile);
   }
 }
 
-export function attemptDelete(dirs, deleteFileName) {
-  const fileName = deleteFileName.replace(/\.delete$/, '');
-
-  const filesToRemove = [
-    path.join(dirs.a, fileName),
-    path.join(dirs.b, fileName),
-    path.join(dirs.a, deleteFileName),
-    path.join(dirs.b, deleteFileName),
-  ];
-
-  for (const file of filesToRemove) {
-    if (fs.existsSync(file)) {
-      fs.removeSync(file);
-      log(`deleted ${file}`);
-    }
-  }
-
-  return fileName;
+/** Snapshot shared regular files only after copying and conflict resolution have succeeded. */
+function saveSharedCatalog(directories) {
+  const sourceKeys = syncEntries(directories.a).filter(filename => fs.statSync(filename).isFile()).map(filename => relativeKey(directories.a, filename));
+  const destinationKeys = new Set(syncEntries(directories.b).filter(filename => fs.statSync(filename).isFile()).map(filename => relativeKey(directories.b, filename)));
+  const shared = new Set(sourceKeys.filter(key => destinationKeys.has(key)));
+  for (const root of Object.values(directories)) saveCatalog(root, shared);
 }
 
-export function clean(dirA, dirB) {
-  const dirs = {
-    a: path.resolve(dirA),
-    b: path.resolve(dirB),
-  };
-
-  // Bug fix: collect all .delete filenames relative to their resolved dir roots
-  const deleteFileNames = new Set([
-    ...globSync(`${dirs.a}/**/*.delete`, { dot: true }).map(f => f.substring(dirs.a.length)),
-    ...globSync(`${dirs.b}/**/*.delete`, { dot: true }).map(f => f.substring(dirs.b.length)),
-  ]);
-
-  if (deleteFileNames.size === 0) return;
-
-  const deletions = mergeDeletionSets(loadDeletions(dirs.a), loadDeletions(dirs.b));
-
-  for (const deleteFileName of deleteFileNames) {
-    // Bug fix: pass resolved dirs object instead of raw unresolved strings
-    const deletedFile = attemptDelete(dirs, deleteFileName);
-    deletions.add(deletedFile);
-  }
-
-  saveDeletions(dirs.a, deletions);
-  saveDeletions(dirs.b, deletions);
-}
-
-export function merge(dirA, dirB) {
-  log(`syncing ${dirA} <-> ${dirB}`);
-
-  clean(dirA, dirB);
-
-  const dirs = {
-    a: path.resolve(dirA),
-    b: path.resolve(dirB),
-  };
-
-  const deletionsPathA = path.join(dirs.a, DELETIONS_FILE);
-  const deletionsPathB = path.join(dirs.b, DELETIONS_FILE);
-  const catalogPathA = path.join(dirs.a, SYNC_CATALOG_FILE);
-  const catalogPathB = path.join(dirs.b, SYNC_CATALOG_FILE);
-
-  // Load the merged deletions manifest from both dirs
-  const deletions = mergeDeletionSets(loadDeletions(dirs.a), loadDeletions(dirs.b));
-
-  // Detect implicit deletions: use the intersection of both catalogs so that a
-  // fresh or replaced directory (no catalog) doesn't trigger false deletions.
-  const catalogA = loadCatalog(dirs.a);
-  const catalogB = loadCatalog(dirs.b);
-  const sharedCatalog = new Set([...catalogA].filter(f => catalogB.has(f)));
-
-  for (const shortPath of sharedCatalog) {
-    const fileA = path.join(dirs.a, shortPath);
-    const fileB = path.join(dirs.b, shortPath);
-    const inA = fs.existsSync(fileA);
-    const inB = fs.existsSync(fileB);
-
-    if (inA && inB) continue; // still present in both — no deletion to propagate
-
-    if (inA) {
-      fs.removeSync(fileA);
-      log(`deleted ${fileA} (removed from synced pair)`);
-    } else if (inB) {
-      fs.removeSync(fileB);
-      log(`deleted ${fileB} (removed from synced pair)`);
-    }
-    // File removed from catalog by not carrying it into the rebuilt catalog below
-  }
-
-  // Exclude manifest files from normal sync — they're managed separately
-  const dirFiles = {
-    a: globSync(`${dirs.a}/**/*`, { dot: true }).filter(f => f !== deletionsPathA && f !== catalogPathA),
-    b: globSync(`${dirs.b}/**/*`, { dot: true }).filter(f => f !== deletionsPathB && f !== catalogPathB),
-  };
-
-  const conflicts = findConflicts(dirs, dirFiles);
-  const nonConflictsA = findNonConflicts(dirFiles.a, dirs.a, conflicts);
-  const nonConflictsB = findNonConflicts(dirFiles.b, dirs.b, conflicts);
-
-  copyTo(nonConflictsA, dirs.a, dirs.b, deletions);
-  copyTo(nonConflictsB, dirs.b, dirs.a, deletions);
-  copyConflicts(conflicts, dirs, deletions);
-
-  // Sync the deletions manifest to both dirs so it persists across fresh syncs
+/** Synchronize independent roots, preserving validated deletion history and rejecting ambiguous data. */
+export function merge(source, destination) {
+  const directories = prepareSync(source, destination);
+  cleanMarkers(directories);
+  propagateMissingFiles(directories);
+  const deletions = mergeDeletionSets(loadDeletions(directories.a), loadDeletions(directories.b));
+  const files = { a: syncEntries(directories.a), b: syncEntries(directories.b) };
+  const conflicts = findConflicts(directories, files);
+  copyConflicts(conflicts, directories, deletions);
+  copyTo(findNonConflicts(files.a, directories.a, conflicts), directories.a, directories.b, deletions);
+  copyTo(findNonConflicts(files.b, directories.b, conflicts), directories.b, directories.a, deletions);
   if (deletions.size > 0) {
-    saveDeletions(dirs.a, deletions);
-    saveDeletions(dirs.b, deletions);
+    for (const root of Object.values(directories)) saveDeletions(root, deletions);
   }
-
-  // Rebuild catalog from all files now present in both dirs.
-  // Re-scanning after sync ensures the catalog reflects actual post-sync state.
-  const filesA = new Set(
-    globSync(`${dirs.a}/**/*`, { dot: true })
-      .filter(f => f !== deletionsPathA && f !== catalogPathA && !fs.lstatSync(f).isDirectory())
-      .map(f => f.substring(dirs.a.length))
-  );
-  const filesB = new Set(
-    globSync(`${dirs.b}/**/*`, { dot: true })
-      .filter(f => f !== deletionsPathB && f !== catalogPathB && !fs.lstatSync(f).isDirectory())
-      .map(f => f.substring(dirs.b.length))
-  );
-
-  const newCatalog = new Set();
-  for (const shortPath of filesA) {
-    if (filesB.has(shortPath)) newCatalog.add(shortPath);
-  }
-
-  saveCatalog(dirs.a, newCatalog);
-  saveCatalog(dirs.b, newCatalog);
-
-  log('Done');
+  saveSharedCatalog(directories);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  program
-    .command('merge <dirA> <dirB>')
-    .description('Syncs two directories to have the same contents')
-    .action(merge);
-
+  program.command('merge <dirA> <dirB>').description('Syncs two directories to have the same contents').action(merge);
   program.parse();
 }

@@ -1,6 +1,6 @@
 {
   "name": "@briananders/two-way-merge",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "type": "module",
   "description": "Merges two directories into each other",
   "main": "index.js",
@@ -8,10 +8,10 @@
   "license": "ISC",
   "dependencies": {
     "commander": "^12.0.0",
-    "fs-extra": "^11.0.0",
-    "glob": "^13.0.0"
+    "fs-extra": "^11.0.0"
   },
   "devDependencies": {
+    "@vitest/coverage-v8": "^4.0.18",
     "vitest": "^4.0.0"
   },
   "bin": {

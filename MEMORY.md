@@ -1,0 +1,15 @@
+Repository memory for two-way-merge
+
+The required local, CI and exact-revision publishing gate is `bash scripts/check.sh`. AGENTS.md requires regression-first TDD, descriptive function comments, simple domain names, preserved assertions, and current README.md and MEMORY.md. The source gate rejects uncommented named functions and requires both documents in a code-changing diff; it checks presence, not the truth of documentation or comment quality. Install tracked hooks in each clone with `python3 scripts/version.py --install`. Use `QUALITY_BASE=<base-commit> bash scripts/check.sh` to check documentation continuity for a revision range. Keep coverage floors intact and add meaningful failure and output assertions when changing behavior.
+
+Use Node 26 for development, run `npm ci`, then `bash scripts/check.sh`. It runs release-policy tests, JavaScript syntax checks and 84 Vitest cases with V8 coverage over index.js and src/**/*.js. Enforced floors are 95% statements, 90% branches, 100% functions and 98% lines. The CLI has a spawned-process contract test; V8 parent-process coverage does not attribute child-process CLI lines.
+
+filesystem.js owns contained portable state paths, literal file discovery, symlink rejection within declared roots, bounded hashing and atomic replacement. Metadata uses a validated versioned schema; corruption fails before synchronization instead of discarding deletion history. Roots must exist and be independent. All conflicts are preflighted; equal timestamps with different bytes require resolution. Copy/state replacement uses unique same-directory temporary files and cleanup. This is not a globally transactional sync or protection against a hostile concurrent writer: callers must exclusively own both trees during sync and retain backups. Existing index tests own synchronization/deletion history; safety tests own malicious paths, metadata corruption, conflicts, original preservation and CLI behavior. Measured coverage: 96.26% statements, 91.34% branches, 100% functions and 98.98% lines. Runtime support remains Node >=18; test tooling uses Node 26.
+
+.release.json is the immutable first-parent version anchor. VERSION and package/native metadata are synchronized by scripts/version.py. Publishing uses destination-specific exact-source checkpoints, refuses reused version identities and skips older failures after a newer successful release. DEPLOYMENT.md records destination credentials and recovery procedures. Local tests use temporary repositories and mocked account APIs; they do not establish live account authorization, store approval or Apple notarization.
+
+
+The Node quality gate runs `npm audit --audit-level=moderate` before product checks. Dependency updates must retain the behavioral and coverage gates; an audit outage or moderate-or-higher finding blocks publication.
+
+
+Compatible dependency updates resolve the audited Vitest/Vite development dependency findings. Audit and product gates passed with zero reported vulnerabilities after the update; this is a point-in-time registry result.

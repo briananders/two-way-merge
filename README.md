@@ -81,3 +81,16 @@ npm test
 ```sh
 node index.js merge <dirA> <dirB>
 ```
+
+Versioning and automated deployment are documented in [DEPLOYMENT.md](DEPLOYMENT.md). Install the local commit hooks after cloning with `python3 scripts/version.py --install`. Tested main commits publish through `.github/workflows/publish.yml` once the documented account and runner prerequisites are configured.
+
+
+The required local, CI and exact-revision publishing gate is `bash scripts/check.sh`. AGENTS.md requires regression-first TDD, descriptive function comments, simple domain names, preserved assertions, and current README.md and MEMORY.md. The source gate rejects uncommented named functions and requires both documents in a code-changing diff; it checks presence, not the truth of documentation or comment quality. Install tracked hooks in each clone with `python3 scripts/version.py --install`. Use `QUALITY_BASE=<base-commit> bash scripts/check.sh` to check documentation continuity for a revision range. Keep coverage floors intact and add meaningful failure and output assertions when changing behavior.
+
+Use Node 26 for development, run `npm ci`, then `bash scripts/check.sh`. It runs release-policy tests, JavaScript syntax checks and 84 Vitest cases with V8 coverage over index.js and src/**/*.js. Enforced floors are 95% statements, 90% branches, 100% functions and 98% lines. The CLI has a spawned-process contract test; V8 parent-process coverage does not attribute child-process CLI lines.
+
+
+The Node quality gate runs `npm audit --audit-level=moderate` before product checks. Dependency updates must retain the behavioral and coverage gates; an audit outage or moderate-or-higher finding blocks publication.
+
+
+Both roots must already exist and must be independent directories. Symbolic links inside either tree, unsafe state paths and malformed metadata stop the sync. If differing files have equal modification times, resolve the conflict explicitly before retrying; neither version is guessed as the winner. Files are discovered literally, including names containing glob characters. File and state replacements are atomic individually, but the entire sync is not a transaction. Keep backups and prevent overlapping sync runs or other writers while it operates.

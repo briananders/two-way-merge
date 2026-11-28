@@ -1,0 +1,8 @@
+scripts/
+tests/
+.github/
+.githooks/
+.release.json
+.DS_Store
+.claude/
+.nvmrc

@@ -1,0 +1,9 @@
+{
+  "anchor": "13ed230c4fabe63c640c6c55cabab22740246bad",
+  "base": "2.0.1",
+  "json": [
+    "package.json",
+    "package-lock.json"
+  ],
+  "plists": []
+}
