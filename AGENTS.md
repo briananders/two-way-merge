@@ -15,7 +15,7 @@ two-way-merge is an npm CLI (`twowaymerge merge <dirA> <dirB>`) that syncs two d
 
 ## Commands
 
-Develop with Node 26, as CI does. Published code must still run on Node 18.
+Develop with the Node version in `.nvmrc`. Published code must still run on Node 18.
 
 ```sh
 npm ci
@@ -27,11 +27,11 @@ node index.js merge <dirA> <dirB>         # use disposable directories only
 
 ## Invariants
 
-- Validate both trees and their state files before changing anything, and plan every content conflict before copying.
+- Check the whole sync for conflicts before changing any file or state.
 - The newer file wins. Files with equal times and different content stop the run; never guess.
 - Each synced root holds `.two-way-merge-catalog.json` (files seen last time) and `.two-way-merge-deletions.json` (permanent deletions). Corrupt state stops the run instead of being reset.
-- A `<name>.delete` marker deletes a file from both sides and records it permanently. A file missing from one side but in both catalogs is also deleted, without a permanent record.
-- Reject symlinks, paths outside the roots and nested roots.
+- An empty `<name>.delete` marker deletes a file from both sides and records it permanently. A file missing from one side but in both catalogs is also deleted, without a permanent record.
+- Reject symlinks, paths outside the roots, nested roots and names that differ only by case or Unicode form.
 - Each file write is atomic. The sync as a whole is not.
 - Coverage floors are 95% statements, 90% branches, 100% functions and 98% lines.
 

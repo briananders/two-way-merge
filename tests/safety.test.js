@@ -161,3 +161,106 @@ describe('atomic file and direct helper contracts', () => {
     expect(fs.readFileSync(path.join(destinationDirectory, 'cli.txt'), 'utf8')).toBe('from CLI');
   });
 });
+
+describe('file-only deletion preflight', () => {
+  it.each(['marker', 'catalog', 'manifest'])('protects a replacement directory from a %s', (mode) => {
+    const saved = path.join(destinationDirectory, 'archive', 'new.txt');
+    fs.outputFileSync(saved, 'keep');
+    if (mode === 'marker') fs.writeFileSync(path.join(sourceDirectory, 'archive.delete'), '');
+    if (mode === 'manifest') saveDeletions(sourceDirectory, new Set(['/archive']));
+    if (mode === 'catalog') {
+      for (const root of [sourceDirectory, destinationDirectory]) saveCatalog(root, new Set(['/archive']));
+    }
+    expect(() => merge(sourceDirectory, destinationDirectory)).toThrow(/regular file/);
+    expect(fs.readFileSync(saved, 'utf8')).toBe('keep');
+    expect(fs.existsSync(path.join(sourceDirectory, 'archive'))).toBe(false);
+  });
+
+  it.each(['nonempty', 'directory', 'metadata', 'nested'])('rejects a %s marker before honoring any valid marker', (kind) => {
+    const original = path.join(destinationDirectory, 'a');
+    fs.writeFileSync(original, 'keep');
+    fs.writeFileSync(path.join(sourceDirectory, 'a.delete'), '');
+    const invalid = path.join(destinationDirectory, 'z.delete');
+    if (kind === 'directory') fs.mkdirSync(invalid);
+    if (kind === 'nonempty') fs.writeFileSync(invalid, 'notes');
+    if (kind === 'metadata') fs.writeFileSync(path.join(destinationDirectory, DELETIONS_FILE + '.delete'), '');
+    if (kind === 'nested') fs.writeFileSync(invalid + '.delete', '');
+    expect(() => merge(sourceDirectory, destinationDirectory)).toThrow(/marker|metadata/);
+    expect(fs.readFileSync(original, 'utf8')).toBe('keep');
+    expect(fs.existsSync(path.join(sourceDirectory, 'a.delete'))).toBe(true);
+  });
+
+  it('requires a real marker to remove an existing file through the helper', () => {
+    const original = path.join(sourceDirectory, 'file');
+    fs.writeFileSync(original, 'keep');
+    expect(() => attemptDelete({ a: sourceDirectory, b: destinationDirectory }, '/file.delete')).toThrow(/marker/);
+    expect(fs.readFileSync(original, 'utf8')).toBe('keep');
+  });
+
+  it('preserves marked files when another pair requires conflict resolution', () => {
+    for (const root of [sourceDirectory, destinationDirectory]) {
+      const conflict = path.join(root, 'different');
+      fs.writeFileSync(conflict, root);
+      fs.utimesSync(conflict, 100, 100);
+    }
+    const marked = path.join(sourceDirectory, 'file');
+    fs.writeFileSync(marked, 'keep');
+    fs.writeFileSync(marked + '.delete', '');
+    expect(() => merge(sourceDirectory, destinationDirectory)).toThrow(/conflict/);
+    expect(fs.readFileSync(marked, 'utf8')).toBe('keep');
+    expect(fs.existsSync(marked + '.delete')).toBe(true);
+  });
+
+  it('runs the CLI through a package-manager symlink', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const executable = path.join(fixtureRoot, 'twowaymerge');
+    fs.symlinkSync(path.resolve('index.js'), executable);
+    fs.writeFileSync(path.join(sourceDirectory, 'note'), 'copy');
+    const result = spawnSync(process.execPath, [executable, 'merge', sourceDirectory, destinationDirectory]);
+    expect(result.status).toBe(0);
+    expect(fs.readFileSync(path.join(destinationDirectory, 'note'), 'utf8')).toBe('copy');
+  });
+});
+
+describe('portable path identity', () => {
+  it.each([['Draft', 'draft'], ['Café', 'CAFE\u0301']])('keeps both versions of %s and %s when their spelling is ambiguous', (left, right) => {
+    const first = path.join(sourceDirectory, left);
+    const second = path.join(destinationDirectory, right);
+    fs.writeFileSync(first, 'left');
+    fs.writeFileSync(second, 'right');
+    expect(() => merge(sourceDirectory, destinationDirectory)).toThrow(/ambiguous/i);
+    expect(fs.readFileSync(first, 'utf8')).toBe('left');
+    expect(fs.readFileSync(second, 'utf8')).toBe('right');
+  });
+
+  it('refuses a differently spelled marker target before removing the real file', () => {
+    fs.writeFileSync(path.join(sourceDirectory, 'Draft.delete'), '');
+    const realFile = path.join(destinationDirectory, 'draft');
+    fs.writeFileSync(realFile, 'keep');
+    expect(() => merge(sourceDirectory, destinationDirectory)).toThrow(/ambiguous/i);
+    expect(fs.readFileSync(realFile, 'utf8')).toBe('keep');
+  });
+
+  it('rejects a path that differs only in case from a reserved manifest', () => {
+    const name = DELETIONS_FILE.toUpperCase();
+    const bytes = JSON.stringify({ version: 1, deletions: [] });
+    fs.writeFileSync(path.join(sourceDirectory, name), bytes);
+    expect(() => merge(sourceDirectory, destinationDirectory)).toThrow(/ambiguous/i);
+    expect(fs.readdirSync(destinationDirectory)).toEqual([]);
+  });
+});
+
+describe('npm distribution', () => {
+  it('ships the CLI and its runtime files without local reports or release tooling', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const result = spawnSync(process.execPath, [process.env.npm_execpath, 'pack', '--dry-run', '--json', '--ignore-scripts'], {
+      encoding: 'utf8',
+      env: { ...process.env, npm_config_cache: path.join(fixtureRoot, 'cache') },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const paths = Object.values(JSON.parse(result.stdout))[0].files.map(entry => entry.path);
+    expect(paths).toContain('index.js');
+    expect(paths).toContain('src/filesystem.js');
+    expect(paths.filter(name => !/^(?:src\/|index\.js$|package\.json$|README\.md$|LICENSE)/.test(name))).toEqual([]);
+  });
+});
